@@ -1,0 +1,88 @@
+name: Build Android APK
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Signing key
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+        run: |
+          if [ -z "$KEYSTORE_PASSWORD" ]; then
+            echo "::warning::No KEYSTORE_PASSWORD secret yet, building with a temporary key"
+            exit 0
+          fi
+          # First run: create the permanent key, locked with the owner's password, and keep it in the repo
+          if [ ! -f signing/textee.p12 ]; then
+            mkdir -p signing
+            keytool -genkeypair -keystore signing/textee.p12 -storetype PKCS12 -alias textee \
+              -keyalg RSA -keysize 3072 -validity 10000 -storepass "$KEYSTORE_PASSWORD" \
+              -dname "CN=NODE Development, O=NODE Development, C=PH"
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add -f signing/textee.p12
+            git commit -m "Add TEXTEE signing key (password-locked) [skip ci]"
+            git push origin HEAD:main
+          fi
+          echo "KEYSTORE_FILE=$GITHUB_WORKSPACE/signing/textee.p12" >> "$GITHUB_ENV"
+          keytool -list -v -keystore signing/textee.p12 -storepass "$KEYSTORE_PASSWORD" | grep "SHA256:"
+
+      - name: Version
+        run: |
+          V="$(tr -d '[:space:]' < version.txt)"
+          echo "VERSION_NAME=$V" >> "$GITHUB_ENV"
+          echo "VERSION_CODE=${{ github.run_number }}" >> "$GITHUB_ENV"
+          if [[ "$V" == 0.* ]]; then echo "IS_TEST=true" >> "$GITHUB_ENV"; else echo "IS_TEST=false" >> "$GITHUB_ENV"; fi
+
+      - name: Build
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+        run: gradle :app:testReleaseUnitTest :app:assembleRelease --no-daemon --stacktrace
+
+      - name: Rename APK
+        run: |
+          cp app/build/outputs/apk/release/app-release.apk "TEXTEE-${VERSION_NAME}.apk"
+          # Same file with a fixed name, so websites can always link to
+          # https://github.com/nodedevfivem/textee/releases/latest/download/TEXTEE.apk
+          cp app/build/outputs/apk/release/app-release.apk "TEXTEE.apk"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TEXTEE-APK
+          path: TEXTEE-*.apk
+
+      # 0.x versions are test builds (marked pre-release); 1.0.0 and up are public releases.
+      - name: Publish release
+        if: github.ref == 'refs/heads/main'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ env.VERSION_NAME }}
+          target_commitish: ${{ github.sha }}
+          prerelease: ${{ env.IS_TEST == 'true' }}
+          make_latest: ${{ env.IS_TEST != 'true' }}
+          name: TEXTEE ${{ env.VERSION_NAME }}${{ env.IS_TEST == 'true' && ' (test build)' || '' }}
+          files: |
+            TEXTEE-*.apk
+            TEXTEE.apk
+          body: |
+            TEXTEE — texting app for Android by NODE Development.
+            Download the APK below, open it on your phone and allow "Install unknown apps" if asked.
